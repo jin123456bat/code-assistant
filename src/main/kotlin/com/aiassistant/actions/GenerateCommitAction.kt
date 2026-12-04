@@ -25,7 +25,6 @@ import java.awt.Container
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 class GenerateCommitAction : AnAction() {
 
@@ -146,13 +145,20 @@ class GenerateCommitAction : AnAction() {
                     }
                     // ponytail: 流式完成后兜底覆盖，防止 invokeLater 异步插入丢失内容
                     // 仅在用户未手动编辑时才做最终覆盖，否则保留用户编辑
+                    // 流式期间编辑器里是模型的原始增量输出，完成后统一替换为清洗结果：
+                    // 去掉前言、代码围栏、多余候选和结尾句号，避免杂质被直接提交
+                    val cleanedMessage =
+                        CommitMessageSanitizer.sanitize(message).ifBlank { message.trim() }
                     app.invokeAndWait {
                         app.runWriteAction {
                             val doc = editor.document ?: return@runWriteAction
                             val currentText = doc.text
                             // 文档内容与流式写入一致或为流式写入的子串（用户未编辑），才做最终覆盖
-                            if (currentText.length <= message.length || currentText.startsWith(message.take(currentText.length))) {
-                                doc.setText(message)
+                            if (currentText.length <= cleanedMessage.length || currentText.startsWith(
+                                    cleanedMessage.take(currentText.length)
+                                )
+                            ) {
+                                doc.setText(cleanedMessage)
                             }
                             // 否则保留用户的编辑
                         }
@@ -176,10 +182,14 @@ class GenerateCommitAction : AnAction() {
      * 只对用户在 IDEA 提交对话框中勾选的文件生成 diff。
      * 优先尝试 git diff（更准确的 unified diff），失败时降级到 ContentRevision 方案。
      *
-     * 文档 §一 三个降级分支:
-     * 1. 首选: git diff --staged -- <勾选文件>
-     * 2. 降级: git diff -- <勾选文件>（staged 无内容时降级）
+     * 文档 §三 三个降级分支:
+     * 1. 首选: git diff HEAD -- <勾选文件>（同时覆盖 staged + unstaged）
+     * 2. 降级: 仓库还没有任何提交时，依次尝试 git diff --staged / git diff
      * 3. 最终降级: SimpleDiff（Myers LCS 算法）+ ContentRevision
+     *
+     * 为什么首选 `diff HEAD` 而不是「--staged 优先、空了再看工作区」：
+     * IDEA 提交的是勾选文件的**工作区当前内容**，文件 add 之后再继续修改时，
+     * `--staged` 只能看到旧版本，生成的 message 会漏掉最新改动。
      */
     private fun buildDiff(project: Project, changes: List<Change>): String {
         if (changes.isEmpty()) return ""
@@ -199,7 +209,8 @@ class GenerateCommitAction : AnAction() {
         }
 
         // 文档 §三：先检查 git 命令是否可用（git --version），不可用则直接降级到 SimpleDiff
-        val gitAvailable = basePath != null && runGitCommand(basePath, "--version").isNotBlank()
+        val gitAvailable =
+            basePath != null && GitDiffSupport.runGit(basePath, "--version").isSuccess
 
         if (!gitAvailable) {
             // 文档 §三：git 命令不可用，降级到 SimpleDiff（Myers LCS 算法）+ ContentRevision
@@ -209,27 +220,31 @@ class GenerateCommitAction : AnAction() {
         if (basePath != null && relativePaths.isNotEmpty()) {
             // 文档 §三限制表：路径列表最多 50 个文件，防止 git 命令行参数溢出
             val pathArgs = relativePaths.take(50).toTypedArray()
-
-            // 文档 §一 降级分支1（首选）: git diff --staged -- <勾选文件>
-            val stagedDiff = runGitCommand(basePath, "diff", "--staged", "--", *pathArgs)
-            if (stagedDiff.isNotBlank()) {
-                val fileList = relativePaths.joinToString("\n") { "  - $it" }
-                val stat = runGitCommand(basePath, "diff", "--staged", "--stat", "--", *pathArgs)
-                val recentCommits = runGitCommand(basePath, "log", "--oneline", "-5")
-                return buildGitDiffResult(fileList, stat, recentCommits, stagedDiff)
+            val hasHead = GitDiffSupport.runGit(basePath, "rev-parse", "--verify", "HEAD").isSuccess
+            val diffBases: List<Array<String>> = if (hasHead) {
+                listOf(arrayOf("diff", "HEAD"))
+            } else {
+                // 新仓库还没有 HEAD，已 add 的新文件只能通过 --staged 看到
+                listOf(arrayOf("diff", "--staged"), arrayOf("diff"))
             }
 
-            // 文档 §一 降级分支2: git diff -- <勾选文件>（staged 无内容时降级）
-            val unstagedDiff = runGitCommand(basePath, "diff", "--", *pathArgs)
-            if (unstagedDiff.isNotBlank()) {
+            for (baseArgs in diffBases) {
+                // 命令失败（非 git 目录、权限问题等）时 contentOrNull() 返回 null，
+                // 不会把 fatal:/error: 错误文本当成 diff 发给模型
+                val diffContent = GitDiffSupport.runGit(basePath, *baseArgs, "--", *pathArgs)
+                    .contentOrNull() ?: continue
                 val fileList = relativePaths.joinToString("\n") { "  - $it" }
-                val stat = runGitCommand(basePath, "diff", "--stat", "--", *pathArgs)
-                val recentCommits = runGitCommand(basePath, "log", "--oneline", "-5")
-                return buildGitDiffResult(fileList, stat, recentCommits, unstagedDiff)
+                // --stat 与 diff 使用同一基准，保证摘要和正文一致
+                val stat = GitDiffSupport.runGit(basePath, *baseArgs, "--stat", "--", *pathArgs)
+                    .contentOrNull().orEmpty()
+                val recentCommits = GitDiffSupport.runGit(basePath, "log", "--oneline", "-5")
+                    .contentOrNull().orEmpty()
+                return buildGitDiffResult(fileList, stat, recentCommits, diffContent)
             }
         }
 
         // 文档 §一 降级分支3（最终降级）: SimpleDiff（Myers LCS 算法）+ ContentRevision
+        // 也会走到这里的场景：tracked 文件没有任何变更（例如只有未跟踪的新文件）
         // 文档 §七：SimpleDiff 仅做行级比较，不包含 --stat 摘要和 git log 风格参考
         return buildSimpleDiffForChanges(changes)
     }
@@ -257,7 +272,7 @@ class GenerateCommitAction : AnAction() {
 
         // 超出 50000 字符：优先保留 --stat，按变更行数降序取前30文件，
         // 每文件截断到前500行，尾部标注
-        val truncatedDiff = truncateGitDiff(diffContent, stat)
+        val truncatedDiff = GitDiffSupport.truncateDiff(diffContent)
         val truncatedText = prefix + "Git diff:\n" + truncatedDiff + suffix
 
         if (truncatedText.length <= 50000) return truncatedText
@@ -269,69 +284,6 @@ class GenerateCommitAction : AnAction() {
             append("(diff 内容过大（截断后 ${truncatedText.length} 字符仍超 50,000 上限），此条提交信息生成仅基于变更摘要)")
             if (recentCommits.isNotBlank()) append("\n\nRecent commits for style reference:\n$recentCommits")
         }
-    }
-
-    private fun runGitCommand(basePath: String, vararg args: String): String {
-        val process = try {
-            ProcessBuilder("git", "-C", basePath, *args)
-                .redirectErrorStream(true)
-                .start()
-        } catch (_: Exception) { return "" }
-        return try {
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            process.waitFor(10, TimeUnit.SECONDS)
-            output
-        } catch (_: Exception) {
-            ""
-        } finally {
-            try { process.destroyForcibly() } catch (_: Exception) {}
-        }
-    }
-
-    /**
-     * 对 git diff 原始输出按文件拆分并应用五级截断策略（文档 §九）：
-     * 1. 将 diff 按文件拆分（以 diff --git 行作为分隔）
-     * 2. 每文件统计变更行数（+/-开头），按变更行数降序排序
-     * 3. 取前 30 个文件的 diff
-     * 4. 每文件截断到前 500 行
-     * 5. 如果总文件数超过 30，添加尾部标注
-     */
-    private fun truncateGitDiff(diffContent: String, stat: String): String {
-        // 按 git diff 的文件头分隔（diff --git a/... b/...）
-        val fileDiffs = diffContent.split(Regex("(?=diff --git )")).filter { it.isNotBlank() }
-
-        if (fileDiffs.isEmpty()) return ""
-
-        // 解析每个文件的 diff 块，统计变更行数
-        data class GitFileDiff(val block: String, val changedLineCount: Int)
-
-        val entries = fileDiffs.map { block ->
-            val lines = block.lines()
-            val changedCount = lines.count { it.startsWith("+") && !it.startsWith("+++") }
-                .plus(lines.count { it.startsWith("-") && !it.startsWith("---") })
-
-            // 截断每文件到前 500 行（文档 §九 第三级）
-            val displayBlock = if (lines.size > 500) {
-                lines.take(500)
-                    .joinToString("\n") + "\n... (${lines.size - 500} more lines omitted)"
-            } else {
-                block
-            }
-
-            GitFileDiff(displayBlock, changedCount)
-        }
-
-        // 按变更行数降序排序，取前 30 个文件（文档 §九 第二级）
-        val topEntries = entries.sortedByDescending { it.changedLineCount }.take(30)
-
-        val truncatedBody = topEntries.joinToString("\n") { "${it.block}\n" }
-
-        // 第四级：尾部标注——使用 entries.size（实际 diff 文件数），而非外部传入的总文件数
-        // 因为 git diff 命令行用了 take(50) 限制路径数，且二进制文件会被 git diff 跳过
-        if (entries.size > 30) {
-            return truncatedBody + "\n... (共 ${entries.size} 个文件变更，仅展示前 30 个文件的 diff)\n"
-        }
-        return truncatedBody
     }
 
     /**
@@ -472,33 +424,18 @@ class GenerateCommitAction : AnAction() {
         } catch (_: Exception) { null }
 
         // 文档 §一：读取用户自定义 prompt，未自定义 → 根据系统语言选择中/英文默认 prompt
-        val template = if (!customPrompt.isNullOrBlank()) {
-            customPrompt
+        val isChinese = Locale.getDefault().language.startsWith("zh")
+        val defaultTemplate = if (isChinese) {
+            AppSettingsService.DEFAULT_COMMIT_PROMPT_ZH
         } else {
-            val isChinese = Locale.getDefault().language.startsWith("zh")
-            if (isChinese) {
-                AppSettingsService.DEFAULT_COMMIT_PROMPT_ZH
-            } else {
-                AppSettingsService.DEFAULT_COMMIT_PROMPT
-            }
+            AppSettingsService.DEFAULT_COMMIT_PROMPT
         }
+        val template = if (!customPrompt.isNullOrBlank()) customPrompt else defaultTemplate
 
-        // 分离系统指令和用户数据（diff 内容本身）
-        // 文档 §四 消息角色分离：system = "{diff} 前后的指令文本"，user = "diff 内容本身"
-        // {diff} 之前的文本和之后的文本都是指令部分，拼接后作为 system prompt
-        val beforeDiff = template.substringBefore("{diff}")
-        val afterDiff = template.substringAfter("{diff}")
-        val systemPrompt = (beforeDiff + afterDiff).trim()
-        // 防御：如果分离后 systemPrompt 为空（如用户仅输入 "{diff}" 或 {diff} 在开头），回退到默认系统指令
-        val effectiveSystemPrompt = systemPrompt.ifBlank {
-            val isChinese = Locale.getDefault().language.startsWith("zh")
-            if (isChinese) {
-                AppSettingsService.DEFAULT_COMMIT_PROMPT_ZH
-            } else {
-                AppSettingsService.DEFAULT_COMMIT_PROMPT
-            }
-        }
-        return Pair(effectiveSystemPrompt, diffText)
+        // 分离系统指令和用户数据（diff 内容本身），文档 §四 消息角色分离：
+        // {diff} 前后的文本都是指令部分，拼接后作为 system prompt，diff 数据放入 user。
+        // 拆分逻辑见 CommitPromptSupport（含占位符残留、空指令回退等边界处理）
+        return CommitPromptSupport.split(template, defaultTemplate, diffText)
     }
 
     /**
@@ -516,7 +453,8 @@ class GenerateCommitAction : AnAction() {
 
         // 条件2：检查 staged diff 是否包含 merge 特征
         try {
-            val stagedDiff = runGitCommand(basePath, "diff", "--staged")
+            val stagedDiff =
+                GitDiffSupport.runGit(basePath, "diff", "--staged").contentOrNull().orEmpty()
             if (stagedDiff.isNotBlank()) {
                 // 冲突解决标记：<<<<<<< / ======= / >>>>>>>
                 if (stagedDiff.contains("<<<<<<<") ||
