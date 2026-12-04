@@ -217,7 +217,8 @@ class GenerateCommitAction : AnAction() {
             return buildSimpleDiffForChanges(changes)
         }
 
-        if (basePath != null && relativePaths.isNotEmpty()) {
+        // 走到这里说明 git 可用，basePath 已被编译器推断为非空
+        if (relativePaths.isNotEmpty()) {
             // 文档 §三限制表：路径列表最多 50 个文件，防止 git 命令行参数溢出
             val pathArgs = relativePaths.take(50).toTypedArray()
             val hasHead = GitDiffSupport.runGit(basePath, "rev-parse", "--verify", "HEAD").isSuccess
