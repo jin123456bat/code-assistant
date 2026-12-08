@@ -86,15 +86,76 @@ class CommitMessageSanitizerTest {
     }
 
     @Test
-    fun `丢弃解释性正文只保留 subject`() {
+    fun `保留解释修改原因的正文`() {
         val raw = "fix: 修复空指针\n\n这次修改主要是在判空之后提前返回，避免后续解引用失败。"
-        assertEquals("fix: 修复空指针", CommitMessageSanitizer.sanitize(raw))
+        assertEquals(
+            "fix: 修复空指针\n\n这次修改主要是在判空之后提前返回，避免后续解引用失败。",
+            CommitMessageSanitizer.sanitize(raw)
+        )
     }
 
     @Test
-    fun `非规范输出退化为第一条有效行`() {
+    fun `正文中的要点列表符号被保留`() {
+        val raw = "refactor(agent): 按勾选文件生成提交信息\n\n" +
+                "- 旧实现取的是默认变更列表，勾选项形同虚设\n" +
+                "- 改用提交工作流的 includedChanges，与实际提交范围一致"
+        assertEquals(raw, CommitMessageSanitizer.sanitize(raw))
+    }
+
+    @Test
+    fun `标题与正文之间只保留一个空行`() {
+        val raw = "fix: 修复空指针\n\n\n\n避免后续解引用失败"
+        assertEquals("fix: 修复空指针\n\n避免后续解引用失败", CommitMessageSanitizer.sanitize(raw))
+    }
+
+    @Test
+    fun `正文紧跟标题时补一个空行`() {
+        val raw = "fix: 修复空指针\n避免后续解引用失败"
+        assertEquals("fix: 修复空指针\n\n避免后续解引用失败", CommitMessageSanitizer.sanitize(raw))
+    }
+
+    @Test
+    fun `多个候选时只保留第一个候选的标题和正文`() {
+        val raw = "1. fix: 修复空指针\n\n判空后提前返回，避免解引用失败\n\n" +
+                "2. feat: 新增重试机制\n\n网络抖动时自动重试"
+        assertEquals(
+            "fix: 修复空指针\n\n判空后提前返回，避免解引用失败",
+            CommitMessageSanitizer.sanitize(raw)
+        )
+    }
+
+    @Test
+    fun `前言和围栏被去掉且正文保留`() {
+        val raw =
+            "好的，以下是生成的 commit message：\n```text\nfix: 修复空指针\n\n避免解引用失败\n```"
+        assertEquals("fix: 修复空指针\n\n避免解引用失败", CommitMessageSanitizer.sanitize(raw))
+    }
+
+    @Test
+    fun `正文超过行数上限被截断`() {
+        val body = (1..30).joinToString("\n") { "第 $it 行原因说明" }
+        val result = CommitMessageSanitizer.sanitize("fix: 修复空指针\n\n$body")
+        val bodyLineCount = result.lines().drop(2).size
+        assertTrue(
+            bodyLineCount <= CommitMessageSanitizer.MAX_BODY_LINES,
+            "正文行数 $bodyLineCount 不应超过 ${CommitMessageSanitizer.MAX_BODY_LINES}"
+        )
+        assertTrue(result.startsWith("fix: 修复空指针\n\n第 1 行原因说明"))
+    }
+
+    @Test
+    fun `标题超长截断不影响正文`() {
+        val raw = "fix: " + "修复提交信息生成逻辑".repeat(20) + "\n\n避免提交信息丢失修改原因"
+        val result = CommitMessageSanitizer.sanitize(raw)
+        val lines = result.lines()
+        assertTrue(lines.first().length <= 72, "标题长度 ${lines.first().length} 不应超过 72")
+        assertEquals("避免提交信息丢失修改原因", lines.last())
+    }
+
+    @Test
+    fun `非规范输出退化为第一条有效行并保留正文`() {
         val raw = "Merge branch 'agent' into master\n\n合并 agent 分支"
-        assertEquals("Merge branch 'agent' into master", CommitMessageSanitizer.sanitize(raw))
+        assertEquals(raw, CommitMessageSanitizer.sanitize(raw))
     }
 
     @Test

@@ -12,10 +12,14 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.vcs.FilePath
 import com.intellij.openapi.vcs.VcsDataKeys
 import com.intellij.openapi.vcs.changes.Change
-import com.intellij.openapi.vcs.changes.ChangeListManager
+import com.intellij.openapi.vcs.changes.CurrentContentRevision
+import com.intellij.openapi.vcs.changes.ui.ChangesTree
 import com.intellij.ui.EditorTextField
+import com.intellij.vcs.commit.CommitWorkflowUi
+import com.intellij.vcsUtil.VcsUtil
 import com.aiassistant.ui.chat.DiffKind
 import com.aiassistant.ui.chat.DiffLine
 import com.aiassistant.ui.chat.SimpleDiff
@@ -25,6 +29,10 @@ import java.awt.Container
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.Locale
+import javax.swing.SwingUtilities
+
+/** 勾选的未版本控制目录展开后最多接受的文件数，防止误勾大目录时读取海量文件 */
+private const val MAX_UNVERSIONED_FILES = 200
 
 class GenerateCommitAction : AnAction() {
 
@@ -33,20 +41,37 @@ class GenerateCommitAction : AnAction() {
     @Volatile private var lastClickTime = 0L
     private var loggedCommitPanelFallback = false
 
+    /**
+     * 提交窗口勾选范围的读取结果。
+     *
+     * 把「用户一个都没勾」和「认不出提交面板」区分开：前者是正常状态；后者如果静默退化成
+     * 「整个默认变更列表」，就会把用户没有勾选的代码一起发给模型。
+     */
+    private sealed interface CommitSelection {
+        /** 已识别提交面板；[changes] 为空表示用户没有勾选任何文件，[source] 用于生成时的日志 */
+        data class Resolved(val changes: List<Change>, val source: String) : CommitSelection
+
+        /** 所有已知途径都失败，无法确定勾选范围 */
+        data object Unavailable : CommitSelection
+    }
+
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val hasCommitControl = e.getData(VcsDataKeys.COMMIT_MESSAGE_CONTROL) != null
+        val controlComponent = e.getData(VcsDataKeys.COMMIT_MESSAGE_CONTROL) as? Component
 
         // 可见：只要有 commit 对话框就显示；可用的前提是用户已勾选文件
-        e.presentation.isVisible = hasCommitControl
+        e.presentation.isVisible = controlComponent != null
 
-        val hasSelectedChanges = if (hasCommitControl && project != null) {
-            val controlComponent = e.getData(VcsDataKeys.COMMIT_MESSAGE_CONTROL) as? Component
-            controlComponent != null && getCheckedChanges(controlComponent, project).isNotEmpty()
+        val canGenerate = if (controlComponent != null && project != null) {
+            when (val selection = getCheckedChanges(e, controlComponent, project)) {
+                is CommitSelection.Resolved -> selection.changes.isNotEmpty()
+                // 认不出提交面板时保持可点击，让用户看到明确提示，而不是一个永远灰色的按钮
+                CommitSelection.Unavailable -> true
+            }
         } else {
             false
         }
-        e.presentation.isEnabled = hasSelectedChanges && !isGenerating
+        e.presentation.isEnabled = canGenerate && !isGenerating
         if (isGenerating) e.presentation.text = AiAssistantBundle.message("action.generate.progress")
         else e.presentation.text = AiAssistantBundle.message("action.generate.commit")
     }
@@ -75,8 +100,19 @@ class GenerateCommitAction : AnAction() {
             Messages.showWarningDialog(project, AiAssistantBundle.message("action.generate.setfailed"), "Code Assistant")
             return
         }
-        // 通过反射从 CheckinProjectPanel 拿用户勾选的文件（该类在 vcs-impl，不可编译期引用）
-        val selectedChanges = getCheckedChanges(controlComponent, project)
+        // 只取用户勾选的变更，认不出提交面板时明确报错，绝不退化为整个默认变更列表
+        val selection = when (val result = getCheckedChanges(e, controlComponent, project)) {
+            is CommitSelection.Resolved -> result
+            CommitSelection.Unavailable -> {
+                Messages.showWarningDialog(
+                    project,
+                    AiAssistantBundle.message("action.generate.noselection"),
+                    "Code Assistant"
+                )
+                return
+            }
+        }
+        val selectedChanges = selection.changes
         if (selectedChanges.isEmpty()) {
             Messages.showWarningDialog(
                 project,
@@ -97,6 +133,10 @@ class GenerateCommitAction : AnAction() {
                 val app = ApplicationManager.getApplication()
                 try {
                     val isMerge = isMergeCommit(project)
+                    // 只记录数量与来源，便于核对「是否只发送了勾选的文件」；不记录代码内容
+                    AppLogger.info(
+                        "生成提交信息：${selectedChanges.size} 个勾选变更，来源 ${selection.source}"
+                    )
                     // 文档 §九 Merge Commit：diff 内容仍然正常采集（包含冲突解决后的变更）
                     val diffText = buildDiff(project, selectedChanges)
                     // 文档 §九 空 diff（无变更）：buildDiff() 可能因为所有文件被二进制过滤等原因返回空字符串，
@@ -204,8 +244,7 @@ class GenerateCommitAction : AnAction() {
         }
         val relativePaths = nonBinaryChanges.mapNotNull { change ->
             val vf = change.afterRevision?.file ?: change.beforeRevision?.file ?: return@mapNotNull null
-            val abs = vf.path
-            if (basePath != null && abs.startsWith(basePath)) abs.removePrefix(basePath).removePrefix("/") else abs
+            toRelativePath(vf.path, basePath)
         }
 
         // 文档 §三：先检查 git 命令是否可用（git --version），不可用则直接降级到 SimpleDiff
@@ -234,13 +273,22 @@ class GenerateCommitAction : AnAction() {
                 // 不会把 fatal:/error: 错误文本当成 diff 发给模型
                 val diffContent = GitDiffSupport.runGit(basePath, *baseArgs, "--", *pathArgs)
                     .contentOrNull() ?: continue
+                // 未跟踪的新文件（从未 git add）不会出现在任何 git diff 输出里，
+                // 需要单独补一段 new file diff，否则模型只能看到文件名、看不到新增内容
+                val untrackedPaths = GitDiffSupport.findUntrackedPaths(basePath, relativePaths)
+                val untrackedDiff = buildUntrackedDiff(nonBinaryChanges, untrackedPaths, basePath)
+                val completeDiff = if (untrackedDiff.isEmpty()) {
+                    diffContent
+                } else {
+                    diffContent.trimEnd() + "\n" + untrackedDiff
+                }
                 val fileList = relativePaths.joinToString("\n") { "  - $it" }
                 // --stat 与 diff 使用同一基准，保证摘要和正文一致
                 val stat = GitDiffSupport.runGit(basePath, *baseArgs, "--stat", "--", *pathArgs)
                     .contentOrNull().orEmpty()
                 val recentCommits = GitDiffSupport.runGit(basePath, "log", "--oneline", "-5")
                     .contentOrNull().orEmpty()
-                return buildGitDiffResult(fileList, stat, recentCommits, diffContent)
+                return buildGitDiffResult(fileList, stat, recentCommits, completeDiff)
             }
         }
 
@@ -248,6 +296,51 @@ class GenerateCommitAction : AnAction() {
         // 也会走到这里的场景：tracked 文件没有任何变更（例如只有未跟踪的新文件）
         // 文档 §七：SimpleDiff 仅做行级比较，不包含 --stat 摘要和 git log 风格参考
         return buildSimpleDiffForChanges(changes)
+    }
+
+    /** 把绝对路径转成仓库相对路径，与 `git ls-files` 的输出保持一致 */
+    private fun toRelativePath(absolutePath: String, basePath: String?): String =
+        if (basePath != null && absolutePath.startsWith(basePath)) {
+            absolutePath.removePrefix(basePath).removePrefix("/")
+        } else {
+            absolutePath
+        }
+
+    /**
+     * 为勾选的未跟踪新文件生成 `diff --git` + `new file mode` 形式的新增文件 diff。
+     * 使用与 git 一致的文件头，超大 diff 截断（[GitDiffSupport.truncateDiff]）才能正确按文件拆分。
+     */
+    private fun buildUntrackedDiff(
+        changes: List<Change>,
+        untrackedPaths: Set<String>,
+        basePath: String
+    ): String {
+        if (untrackedPaths.isEmpty()) return ""
+        return changes.mapNotNull { change ->
+            // beforeRevision 非空说明是已跟踪文件的修改，git diff 已经覆盖
+            if (change.beforeRevision != null) return@mapNotNull null
+            val file = change.afterRevision?.file ?: return@mapNotNull null
+            val relativePath = toRelativePath(file.path, basePath)
+            if (relativePath !in untrackedPaths) return@mapNotNull null
+            val content = readContent(change.afterRevision) ?: return@mapNotNull null
+            newFileDiffBlock(relativePath, content)
+        }.joinToString("\n")
+    }
+
+    /** 新增文件的 unified diff，最多保留前 500 行（文档 §九） */
+    private fun newFileDiffBlock(path: String, content: String): String {
+        val lines = content.lines()
+        return buildString {
+            append("diff --git a/$path b/$path\n")
+            append("new file mode 100644\n")
+            append("--- /dev/null\n")
+            append("+++ b/$path\n")
+            append("@@ -0,0 +1,${lines.size} @@\n")
+            lines.take(500).forEach { append("+$it\n") }
+            if (lines.size > 500) {
+                append("... (${lines.size - 500} more lines omitted)\n")
+            }
+        }
     }
 
     /**
@@ -312,16 +405,8 @@ class GenerateCommitAction : AnAction() {
             val block = buildString {
                 when {
                     before == null && after != null -> {
-                        // 新文件：截断到前 500 行（文档 §九 要求）
-                        val lines = after.lines()
-                        append("--- /dev/null\n")
-                        append("+++ b/$path\n")
-                        append("@@ -0,0 +1,${lines.size} @@\n")
-                        val displayLines = lines.take(500)
-                        displayLines.forEach { append("+$it\n") }
-                        if (lines.size > 500) {
-                            append("... (${lines.size - 500} more lines omitted)\n")
-                        }
+                        // 新文件：与 git 分支共用同一段 new file diff（截断到前 500 行）
+                        append(newFileDiffBlock(path, after))
                     }
                     after == null && before != null -> {
                         // 删除文件：截断到前 500 行
@@ -548,72 +633,155 @@ class GenerateCommitAction : AnAction() {
     }
 
     /**
-     * 通过反射从组件树中查找 CheckinProjectPanel 并拿取用户勾选的文件。
-     * CheckinProjectPanel 在 vcs-impl 模块，不可编译期引用，只能运行时反射。
-     * 反射成功但 getSelectedChanges() 返回空（用户未勾选文件）→ 返回空列表（文档 §九）。
-     * 若反射失败（新版 Commit UI 等），降级使用 defaultChangeList.changes。
+     * 读取用户在提交窗口中**勾选**的变更（不是全部未提交变更）。
+     *
+     * 按可靠性依次尝试：
+     * 1. `VcsDataKeys.COMMIT_WORKFLOW_UI` —— 官方入口。模态 Commit 对话框和非模态 Commit
+     *    工具窗口的 workflow handler 都会把它放进 dataContext，
+     *    `includedChanges` / `includedUnversionedFiles` 就是本次实际要提交的内容。
+     * 2. 组件树中的 `ChangesTree.includedSet` —— 勾选状态的真实持有者。
+     *    注意不能只沿 parent 链向上找：非模态提交窗口里 changes 树和 message 输入框是兄弟节点，
+     *    旧实现正是因为只向上找、找不到就退回 defaultChangeList，导致全量 diff 被发给模型。
+     * 3. 旧版 `CheckinProjectPanel.getSelectedChanges()`（反射，该类在 vcs-impl）。
+     *
+     * 三条路都失败时返回 [CommitSelection.Unavailable]，由调用方提示用户；
+     * 已识别面板但用户没勾选时返回 `Resolved(emptyList())`，同样不再退回 defaultChangeList。
      */
-    private fun getCheckedChanges(controlComponent: Component, project: Project): List<Change> {
-        var parent: Container? = controlComponent.parent
-        while (parent != null) {
-            // 旧版 Commit UI：CheckinProjectPanel.getSelectedChanges()
-            if (parent.javaClass.name.contains("CheckinProjectPanel")) {
-                try {
-                    val method = parent.javaClass.getMethod("getSelectedChanges")
-                    @Suppress("UNCHECKED_CAST")
-                    val changes =
-                        (method.invoke(parent) as? Collection<*>)?.filterIsInstance<Change>()
-                            ?: emptyList()
-                    if (changes.isNotEmpty()) return changes
-                    // 文档 §九：反射成功但用户未勾选任何文件（无 Staged Changes 且无 Unstaged Changes），
-                    // getCheckedChanges() 应返回空列表，不应降级到 defaultChangeList.changes，
-                    // 否则会导致按钮误显示并获取所有未提交变更而非用户勾选的变更
-                    return emptyList()
-                } catch (_: Exception) { /* reflection failed, try next parent */
-                }
-            }
-            // 新版 Commit UI：ChangesBrowser / CommitChangeListPanel
-            if (parent.javaClass.name.contains("ChangesBrowser") ||
-                parent.javaClass.name.contains("CommitChangeListPanel")
-            ) {
-                try {
-                    for (methodName in listOf(
-                        "getIncludedChanges",
-                        "getSelectedChanges"
-                    )) {
-                        try {
-                            val method = parent.javaClass.getMethod(methodName)
-
-                            @Suppress("UNCHECKED_CAST")
-                            val raw = method.invoke(parent) as? Collection<*> ?: continue
-                            if (raw.isEmpty()) continue
-                            val changes = raw.filterIsInstance<Change>()
-                            if (changes.isNotEmpty()) return changes
-                            // ponytail: 新版 UI 可能返回包装类型(ChangeNode等)，尝试提取内部 Change
-                            val extracted = raw.mapNotNull { elem ->
-                                (elem as? Change) ?: try {
-                                    elem?.javaClass?.getMethod("getChange")?.invoke(elem) as? Change
-                                } catch (_: Exception) {
-                                    null
-                                }
-                            }
-                            if (extracted.isNotEmpty()) return extracted
-                        } catch (_: NoSuchMethodException) {
-                            continue
-                        }
-                    }
-                } catch (_: Exception) { /* reflection failed, try next parent */
-                }
-            }
-            parent = parent.parent
+    private fun getCheckedChanges(
+        e: AnActionEvent,
+        controlComponent: Component,
+        project: Project
+    ): CommitSelection {
+        val workflowUi = try {
+            VcsDataKeys.COMMIT_WORKFLOW_UI.getData(e.dataContext)
+        } catch (_: Exception) {
+            null
         }
-        // 降级：所有反射路径失败（未知 Commit UI），使用 default changelist
-        // ponytail: 仅首次记录，避免 update() 高频调用刷屏
+        if (workflowUi != null) {
+            try {
+                return CommitSelection.Resolved(readIncludedChanges(workflowUi), "CommitWorkflowUi")
+            } catch (ex: Exception) {
+                AppLogger.warn("getCheckedChanges: read CommitWorkflowUi failed: ${ex.message}")
+            }
+        }
+
+        findChangesTree(controlComponent)?.let { tree ->
+            val included = try {
+                tree.includedSet
+            } catch (ex: Exception) {
+                AppLogger.warn("getCheckedChanges: read ChangesTree.includedSet failed: ${ex.message}")
+                null
+            }
+            if (included != null) {
+                val changes = included.filterIsInstance<Change>()
+                val unversioned = toUnversionedChanges(included.filterIsInstance<FilePath>())
+                return CommitSelection.Resolved(changes + unversioned, "ChangesTree.includedSet")
+            }
+        }
+
+        findCheckinProjectPanel(controlComponent)?.let { panel ->
+            try {
+                val method = panel.javaClass.getMethod("getSelectedChanges")
+                val changes =
+                    (method.invoke(panel) as? Collection<*>)?.filterIsInstance<Change>().orEmpty()
+                return CommitSelection.Resolved(changes, "CheckinProjectPanel")
+            } catch (ex: Exception) {
+                AppLogger.warn("getCheckedChanges: CheckinProjectPanel reflection failed: ${ex.message}")
+            }
+        }
+
+        // 仅首次记录，避免 update() 高频调用刷屏
         if (!loggedCommitPanelFallback) {
-            AppLogger.info("getCheckedChanges: no known commit panel found, falling back to defaultChangeList")
+            AppLogger.info("getCheckedChanges: no known commit panel found for project ${project.name}")
             loggedCommitPanelFallback = true
         }
-        return ChangeListManager.getInstance(project).defaultChangeList.changes.toList()
+        return CommitSelection.Unavailable
+    }
+
+    /**
+     * 勾选变更 + 勾选的未版本控制文件（后者不在 Change 列表里，需要包装成新增文件）。
+     *
+     * 这里用反射读 `getIncludedChanges` / `getIncludedUnversionedFiles`：直接写
+     * `workflowUi.includedChanges` 在本项目的编译 classpath（IC 2024.3）下编译不过
+     * （Unresolved reference），而字节码里的 getter 是存在的。运行时读取失败会抛给调用方，
+     * 由它继续尝试 ChangesTree 途径。
+     */
+    private fun readIncludedChanges(workflowUi: CommitWorkflowUi): List<Change> {
+        val changes =
+            invokeIncludedCollection(workflowUi, "getIncludedChanges").filterIsInstance<Change>()
+        val unversionedPaths = invokeIncludedCollection(workflowUi, "getIncludedUnversionedFiles")
+            .filterIsInstance<FilePath>()
+        return changes + toUnversionedChanges(unversionedPaths)
+    }
+
+    private fun invokeIncludedCollection(target: Any, methodName: String): Collection<*> {
+        val method = target.javaClass.methods.firstOrNull {
+            it.name == methodName &&
+                    it.parameterCount == 0 &&
+                    Collection::class.java.isAssignableFrom(it.returnType)
+        } ?: throw NoSuchMethodException("${target.javaClass.name}.$methodName")
+        return method.invoke(target) as? Collection<*> ?: emptyList<Any>()
+    }
+
+    /**
+     * 未版本控制文件（Unversioned Files）没有对应的 Change，这里包装成「新增文件」，
+     * 否则用户只勾选了新文件时会得到空 diff。目录会展开成其中的文件（勾选新建包目录很常见）。
+     */
+    private fun toUnversionedChanges(paths: List<FilePath>): List<Change> {
+        if (paths.isEmpty()) return emptyList()
+        val result = mutableListOf<Change>()
+        val queue = ArrayDeque(paths)
+        while (queue.isNotEmpty() && result.size < MAX_UNVERSIONED_FILES) {
+            val path = queue.removeFirst()
+            val virtualFile = path.virtualFile
+            when {
+                virtualFile == null -> result += Change(null, CurrentContentRevision(path))
+                virtualFile.isDirectory -> virtualFile.children.forEach {
+                    queue.addLast(
+                        VcsUtil.getFilePath(
+                            it
+                        )
+                    )
+                }
+
+                else -> result += Change(null, CurrentContentRevision(path))
+            }
+        }
+        return result
+    }
+
+    /**
+     * 在提交窗口中找勾选树。先沿 parent 链向上（命中即返回），
+     * 找不到再从窗口根节点深度优先向下找，覆盖「树与输入框是兄弟节点」的新版布局。
+     */
+    private fun findChangesTree(controlComponent: Component): ChangesTree? {
+        var parent: Container? = controlComponent.parent
+        while (parent != null) {
+            if (parent is ChangesTree) return parent
+            parent = parent.parent
+        }
+        val root = SwingUtilities.getWindowAncestor(controlComponent) ?: controlComponent
+        return findChangesTreeDepthFirst(root)
+    }
+
+    private fun findChangesTreeDepthFirst(component: Component): ChangesTree? {
+        if (component is ChangesTree) return component
+        if (component is Container) {
+            for (child in component.components) {
+                findChangesTreeDepthFirst(child)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /** 旧版模态 Commit 对话框的面板，沿 parent 链向上查找 */
+    private fun findCheckinProjectPanel(controlComponent: Component): Container? {
+        var parent: Container? = controlComponent.parent
+        while (parent != null) {
+            if (parent.javaClass.name.contains("CheckinProjectPanel")) return parent
+            parent = parent.parent
+        }
+        return null
     }
 
     private fun findEditorField(component: Component): EditorTextField? {

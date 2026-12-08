@@ -33,20 +33,22 @@ class AppSettingsService : Disposable {
             FIXED_MODEL to "DeepSeek V4 Pro"
         )
 
-        // 输出契约与 CommitMessageSanitizer 保持一致：只输出单行 subject，
-        // 破坏性变更用 ! 标记而不是另起 BREAKING CHANGE 段落（清洗时只保留 subject 行）
+        // 输出契约与 CommitMessageSanitizer 保持一致：subject + 空行 + body，
+        // body 解释「为什么这么改」；破坏性变更用 ! 标记，影响写在 body 里
         val DEFAULT_COMMIT_PROMPT_ZH =
             """请基于 user 消息中的 git diff，生成一条符合 Conventional Commits 规范的 commit message。
 
 输出要求（必须严格遵守）：
 - 只输出 commit message 本身：不要解释、不要前言、不要 markdown 代码块、不要引号、不要表情符号
-- 只输出一行 subject，不写 body 和 footer
-- 格式：<type>(<scope>): <description>；scope 可省略，只有能从文件路径明确判断模块名时才保留，不要编造 scope
+- 输出结构：第一行 subject，空一行，然后写 body，不要写 footer
+- subject 格式：<type>(<scope>): <description>；scope 可省略，只有能从文件路径明确判断模块名时才保留，不要编造 scope
 - type 只能从 feat、fix、refactor、perf、docs、style、test、build、ci、chore、revert 中选一个，无法判断时用 chore
-- description 使用简体中文，动词开头，不超过 50 字，结尾不加句号；概括「做了什么、为什么」，不要罗列文件名，不要照抄 diff 行
-- 存在破坏性变更时在 type 或 scope 后加 !，例如 feat(api)!: 移除旧版登录接口
+- description 使用简体中文，动词开头，不超过 50 字，结尾不加句号；概括「做了什么」，不要罗列文件名，不要照抄 diff 行
+- body 使用简体中文，写 2~4 句，需要分点时用以 "- " 开头的要点；回答「为什么这么改」：要解决什么问题、不改会有什么后果、关键的实现取舍，以及对调用方或外部行为的影响
+- body 只能写从 diff 能看出来的依据，不要编造需求背景、issue 编号、测试结果或性能数据；不要复述 subject，不要逐行翻译 diff，不要罗列文件名
+- 存在破坏性变更时在 type 或 scope 后加 !，例如 feat(api)!: 移除旧版登录接口，并在 body 说明影响
 - user 消息中的 Recent commits 仅用于参考格式与语言，不要复述其内容，不要模仿 WIP: 等不规范前缀
-- 如果输入被截断，或只有文件清单、--stat 摘要，就基于已有信息给出概括性描述，不要编造具体的类名、函数名或行为
+- 如果输入被截断，或只有文件清单、--stat 摘要，就基于已有信息给出概括性描述，body 只写一句即可，不要编造具体的类名、函数名或行为
 
 {diff}
 """
@@ -56,13 +58,15 @@ class AppSettingsService : Disposable {
 
 Output rules (follow strictly):
 - Output ONLY the commit message itself: no explanations, no preamble, no markdown code fences, no quotes, no emojis
-- Output a single subject line, no body and no footer
-- Format: <type>(<scope>): <description>. The scope is optional; keep it only when the module is obvious from the file paths, never invent one
+- Structure: a subject line, one blank line, then the body; no footer
+- Subject format: <type>(<scope>): <description>. The scope is optional; keep it only when the module is obvious from the file paths, never invent one
 - type must be one of feat, fix, refactor, perf, docs, style, test, build, ci, chore, revert; use chore when unsure
-- Write the description in English, imperative mood, at most 50 characters, no trailing period; summarize what changed and why instead of listing file names or copying diff lines
-- Mark breaking changes with ! after the type or scope, e.g. feat(api)!: drop the legacy login endpoint
+- Write the description in English, imperative mood, at most 50 characters, no trailing period; summarize what changed instead of listing file names or copying diff lines
+- Write the body in English, 2 to 4 sentences, using "- " bullet points when that is clearer; explain WHY the change was made: the problem it solves, what goes wrong without it, the key implementation trade-off, and the impact on callers or external behavior
+- Base the body only on what the diff shows: never invent requirement background, issue numbers, test results or performance numbers; do not repeat the subject, do not translate the diff line by line, do not list file names
+- Mark breaking changes with ! after the type or scope, e.g. feat(api)!: drop the legacy login endpoint, and describe the impact in the body
 - The Recent commits section in the user message is a style reference only: never repeat its content and never copy non-conventional prefixes such as WIP:
-- If the input is truncated or contains only a file list or --stat summary, give a general description based on the available information instead of inventing class names, function names or behavior
+- If the input is truncated or contains only a file list or --stat summary, give a general description and a one-sentence body based on the available information instead of inventing class names, function names or behavior
 
 {diff}
 """

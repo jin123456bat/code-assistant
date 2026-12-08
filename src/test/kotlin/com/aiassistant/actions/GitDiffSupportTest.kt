@@ -150,4 +150,64 @@ class GitDiffSupportTest {
         assertTrue(result.contains("+line-0"))
         assertFalse(result.contains("+line-599"), "超出 500 行的内容应被丢弃")
     }
+
+    // ═══════════════════════════ 未跟踪文件识别 ═══════════════════════════
+
+    @Test
+    fun `未跟踪文件被识别而已跟踪文件被排除`() {
+        val repo = createRepo("untracked-repo")
+        File(repo, "tracked.txt").writeText("one\n")
+        git(repo, "add", "tracked.txt")
+        git(repo, "commit", "-m", "init")
+        File(repo, "tracked.txt").writeText("two\n")
+        File(repo, "new.txt").writeText("brand new\n")
+
+        val result = GitDiffSupport.findUntrackedPaths(
+            repo.absolutePath,
+            listOf("tracked.txt", "new.txt")
+        )
+        assertEquals(setOf("new.txt"), result)
+    }
+
+    @Test
+    fun `已 add 的新文件不算未跟踪文件`() {
+        val repo = createRepo("staged-new-file-repo")
+        File(repo, "a.txt").writeText("one\n")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-m", "init")
+        File(repo, "added.txt").writeText("added\n")
+        git(repo, "add", "added.txt")
+
+        val result = GitDiffSupport.findUntrackedPaths(repo.absolutePath, listOf("added.txt"))
+        assertTrue(result.isEmpty(), "已 add 的文件会出现在 git diff HEAD 中，不能重复追加：$result")
+    }
+
+    @Test
+    fun `被 ignore 的文件不算未跟踪变更`() {
+        val repo = createRepo("ignored-repo")
+        File(repo, ".gitignore").writeText("*.log\n")
+        File(repo, "debug.log").writeText("noise\n")
+        File(repo, "new.txt").writeText("content\n")
+
+        val result = GitDiffSupport.findUntrackedPaths(
+            repo.absolutePath,
+            listOf("debug.log", "new.txt")
+        )
+        assertEquals(setOf("new.txt"), result)
+    }
+
+    @Test
+    fun `空路径列表直接返回空集合`() {
+        assertTrue(
+            GitDiffSupport.findUntrackedPaths(tempFolder.root.absolutePath, emptyList()).isEmpty()
+        )
+    }
+
+    @Test
+    fun `非 git 目录查询未跟踪文件返回空集合`() {
+        val plainDir = tempFolder.newFolder("plain-untracked")
+        assertTrue(
+            GitDiffSupport.findUntrackedPaths(plainDir.absolutePath, listOf("a.txt")).isEmpty()
+        )
+    }
 }

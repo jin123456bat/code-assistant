@@ -76,6 +76,27 @@ object GitDiffSupport {
     }
 
     /**
+     * 找出 [paths] 中**未跟踪**（untracked）的文件，即从未 `git add` 过的新文件。
+     *
+     * 用途：`git diff HEAD` / `git diff --staged` 都不会输出未跟踪文件的内容，
+     * 勾选了新文件时需要单独补一段 new file diff，否则模型只能看到文件名。
+     *
+     * `--exclude-standard` 让 .gitignore 排除的文件不参与（它们不属于待提交内容）。
+     * 命令失败（非 git 目录、git 不可用）时返回空集合，调用方按「没有未跟踪文件」继续。
+     *
+     * @return 相对仓库根目录的路径集合，路径分隔符与 git 输出一致（`/`）
+     */
+    fun findUntrackedPaths(basePath: String, paths: List<String>): Set<String> {
+        if (paths.isEmpty()) return emptySet()
+        val result = runGit(
+            basePath,
+            "ls-files", "--others", "--exclude-standard", "--", *paths.toTypedArray()
+        )
+        val content = result.contentOrNull() ?: return emptySet()
+        return content.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    /**
      * 超大 diff 截断：
      * 1. 按 `diff --git` 头拆分成单文件块
      * 2. 统计每块变更行数（排除 +++ / --- 文件头）
